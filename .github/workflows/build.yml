@@ -1,1 +1,322 @@
+# ─────────────────────────────────────────────────────────────────────────────────────────────
+#  Music Library Kico · compilación automática en GitHub
+#
+#  Cada vez que subes el código (un .zip con él, o la carpeta del proyecto), GitHub:
+#    1. compila la app y la firma con tu clave,
+#    2. publica el APK en «Releases» de este repositorio,
+#    3. las apps ya instaladas ven el aviso «Nueva versión disponible» y se actualizan.
+#
+#  Solo hace falta UNA clave, guardada una vez en el repositorio:
+#    Settings › Secrets and variables › Actions › New repository secret
+#    Name: FIRMA_KICO      Secret: el contenido de FIRMA_KICO.txt
+#
+#  El repositorio tiene que ser PÚBLICO para que las apps puedan descargar las actualizaciones.
+#  Guía paso a paso: PUBLICAR-EN-GITHUB.md
+# ─────────────────────────────────────────────────────────────────────────────────────────────
+name: Compilar APK
 
+on:
+  push:
+    branches: [main, master]
+    paths-ignore:
+      - '**.md'
+      - '.github/**'
+  workflow_dispatch:
+    inputs:
+      notas:
+        description: 'Novedades de esta versión (opcional; si lo dejas vacío se usa el mensaje del commit)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: compilar-apk
+  cancel-in-progress: false
+
+env:
+  # Huella SHA-256 del certificado con el que se firma la app. Solo se publica un APK firmado con
+  # ESTA clave: los móviles rechazan una actualización firmada con otra. No la cambies.
+  HUELLA_FIRMA: 06fe173bb24f6effac8360c087e2e65e3631633f25599833175c12ff66e5df4d
+  APK_NOMBRE: MusicLibraryKico.apk
+
+jobs:
+  apk:
+    name: Compilar y publicar
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Buscar el código (carpeta o .zip)
+        id: codigo
+        shell: bash
+        run: |
+          set -euo pipefail
+          es_proyecto() { [ -f "$1/package.json" ] && [ -f "$1/android/app/build.gradle" ]; }
+          buscar_proyecto() {
+            local base="$1" f d
+            while IFS= read -r f; do
+              d="$(dirname "$f")"
+              if es_proyecto "$d"; then echo "$d"; return 0; fi
+            done < <(find "$base" -maxdepth 4 -name package.json -not -path '*/node_modules/*' -not -path '*/.git/*' | awk '{ print length, $0 }' | sort -n | cut -d' ' -f2-)
+            return 1
+          }
+          zips_subidos() { git show --pretty=format: --name-only HEAD -- '*.zip' '*.ZIP' | grep -v '^\.github/' | grep . || true; }
+
+          ZIP=""
+          DIR=""
+          # 1) Un .zip subido en este último cambio
+          while IFS= read -r z; do
+            if [ -n "$z" ] && [ -f "$z" ]; then ZIP="$z"; break; fi
+          done < <(zips_subidos)
+          # 2) Si no, la carpeta del proyecto (en la raíz o en una subcarpeta)
+          if [ -z "$ZIP" ]; then
+            DIR="$(buscar_proyecto "$GITHUB_WORKSPACE" || true)"
+          fi
+          # 3) Si no, el .zip más reciente del repositorio
+          if [ -z "$ZIP" ] && [ -z "$DIR" ]; then
+            ZIP="$(git ls-files '*.zip' '*.ZIP' | grep -v '^\.github/' | while IFS= read -r z; do
+                     printf '%s\t%s\n' "$(git log -1 --format=%ct -- "$z" 2>/dev/null || echo 0)" "$z"; done \
+                   | sort -rn | head -n1 | cut -f2- || true)"
+          fi
+
+          if [ -n "$ZIP" ]; then
+            echo "Código: archivo $ZIP ($(du -h "$ZIP" | cut -f1))"
+            DESTINO_ZIP="$RUNNER_TEMP/codigo"
+            rm -rf "$DESTINO_ZIP" && mkdir -p "$DESTINO_ZIP"
+            if ! unzip -q -o "$ZIP" -d "$DESTINO_ZIP"; then
+              echo "::error title=El .zip no se puede abrir::«$ZIP» está dañado o no es un .zip. Vuelve a crearlo y súbelo otra vez."
+              exit 1
+            fi
+            DIR="$(buscar_proyecto "$DESTINO_ZIP" || true)"
+            if [ -z "$DIR" ]; then
+              echo "::error title=El .zip no tiene el proyecto::Dentro de «$ZIP» no está la carpeta del proyecto (con package.json y la carpeta android). Comprime la carpeta completa del código."
+              exit 1
+            fi
+          fi
+
+          if [ -z "$DIR" ]; then
+            echo "::notice title=Todavía no hay código::Sube el .zip con el código (o la carpeta del proyecto) y la app se compilará sola."
+            echo "hay=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Arreglos por si el .zip se hizo en Windows
+          if [ -f "$DIR/android/gradlew" ]; then
+            sed -i 's/\r$//' "$DIR/android/gradlew"
+            chmod +x "$DIR/android/gradlew"
+          fi
+          if [ ! -f "$DIR/android/gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "::error title=Falta un archivo::No está android/gradle/wrapper/gradle-wrapper.jar. Comprime la carpeta del código completa."
+            exit 1
+          fi
+          echo "Proyecto en: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "hay=true" >> "$GITHUB_OUTPUT"
+
+      - name: Comprobar que el repositorio es público
+        if: steps.codigo.outputs.hay == 'true' && github.event.repository.private
+        shell: bash
+        run: |
+          echo "::warning title=Repositorio privado::Se compila, pero las apps NO podrán descargar la actualización mientras el repositorio sea privado. Cámbialo a público: Settings › General › Danger Zone › Change visibility."
+
+      - name: Preparar Node.js
+        if: steps.codigo.outputs.hay == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Preparar Java
+        if: steps.codigo.outputs.hay == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Preparar Gradle
+        if: steps.codigo.outputs.hay == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Preparar la firma
+        if: steps.codigo.outputs.hay == 'true'
+        shell: bash
+        working-directory: ${{ steps.codigo.outputs.dir }}
+        env:
+          FIRMA_KICO: ${{ secrets.FIRMA_KICO }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FIRMA_KICO:-}" ]; then
+            echo "::error title=Falta la clave FIRMA_KICO::Ve a Settings › Secrets and variables › Actions › New repository secret. Name: FIRMA_KICO. Secret: todo el texto de FIRMA_KICO.txt (mira PUBLICAR-EN-GITHUB.md)."
+            exit 1
+          fi
+          # FIRMA_KICO = la firma (kico-release.jks + keystore.properties) comprimida y en base64
+          rm -rf android/keystore android/keystore.properties
+          if ! printf '%s' "$FIRMA_KICO" | tr -d ' \r\n\t' | base64 -d 2>/dev/null | tar -xz -C android 2>/dev/null \
+             || [ ! -f android/keystore.properties ] || [ ! -f android/keystore/kico-release.jks ]; then
+            echo "::error title=FIRMA_KICO no es válida::Borra el secreto FIRMA_KICO y créalo otra vez pegando TODO el texto de FIRMA_KICO.txt, sin cortar nada."
+            exit 1
+          fi
+          prop() { grep -m1 "^$1=" android/keystore.properties | cut -d= -f2- || true; }
+          KICO_STOREPASS="$(prop storePassword)"
+          export KICO_STOREPASS
+          if ! keytool -list -v -keystore android/keystore/kico-release.jks -storepass:env KICO_STOREPASS \
+               -alias "$(prop keyAlias)" > "$RUNNER_TEMP/firma.txt" 2>&1; then
+            echo "::error title=FIRMA_KICO no es válida::La firma no se puede abrir. Vuelve a crear el secreto FIRMA_KICO con el texto de FIRMA_KICO.txt."
+            exit 1
+          fi
+          HUELLA="$(grep -m1 'SHA256:' "$RUNNER_TEMP/firma.txt" | sed 's/.*SHA256: *//' | tr -d ':[:space:]' | tr 'A-F' 'a-f' || true)"
+          rm -f "$RUNNER_TEMP/firma.txt"
+          if [ -n "$HUELLA_FIRMA" ] && [ "$HUELLA" != "$HUELLA_FIRMA" ]; then
+            echo "::error title=Esa no es la firma de la app::FIRMA_KICO es de otra clave. Con otra firma los móviles no podrían actualizar."
+            exit 1
+          fi
+          echo "Firma correcta."
+
+      - name: Compilar la app
+        id: compilar
+        if: steps.codigo.outputs.hay == 'true'
+        shell: bash
+        working-directory: ${{ steps.codigo.outputs.dir }}
+        env:
+          DESTINO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --install "platforms;android-36" "build-tools;36.0.0" > /dev/null || true
+          fi
+          # versionCode: minutos desde 1970 → cada compilación es «más nueva» que la anterior
+          VERSION_CODE=$(( $(date -u +%s) / 60 ))
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+          npm run build:android
+          cd android
+          ./gradlew --no-daemon --console=plain testReleaseUnitTest assembleRelease \
+            "-PkicoVersionCode=$VERSION_CODE" "-PkicoUpdateRepo=$DESTINO"
+
+      - name: Comprobar el APK
+        id: apk
+        if: steps.codigo.outputs.hay == 'true'
+        shell: bash
+        working-directory: ${{ steps.codigo.outputs.dir }}
+        env:
+          DESTINO: ${{ github.repository }}
+          NOTAS_MANUALES: ${{ github.event.inputs.notas }}
+        run: |
+          set -euo pipefail
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          if [ ! -f "$APK" ]; then
+            echo "::error title=No se generó el APK::Revisa el paso «Compilar la app»."
+            exit 1
+          fi
+          BT="$(ls -d "${ANDROID_HOME}"/build-tools/* | sort -V | tail -n1)"
+          HUELLA="$("$BT/apksigner" verify --print-certs "$APK" 2>/dev/null | grep -m1 'SHA-256 digest' | awk '{ print $NF }' || true)"
+          if [ "$HUELLA" != "$HUELLA_FIRMA" ]; then
+            echo "::error title=El APK no está bien firmado::Huella $HUELLA (se esperaba $HUELLA_FIRMA)."
+            exit 1
+          fi
+          # (sed lee toda la salida: con «head» la tubería se corta y el paso fallaría)
+          BADGING="$("$BT/aapt2" dump badging "$APK" | sed -n '1p')"
+          PAQUETE="$(printf '%s' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+          VC="$(printf '%s' "$BADGING" | sed -n "s/.* versionCode='\([0-9]*\)'.*/\1/p")"
+          VN="$(printf '%s' "$BADGING" | sed -n "s/.* versionName='\([^']*\)'.*/\1/p")"
+          if [ "$PAQUETE" != "com.kico.musiclibrary" ] || [ -z "$VC" ] || [ -z "$VN" ]; then
+            echo "::error title=APK inesperado::$BADGING"
+            exit 1
+          fi
+
+          SALIDA="$RUNNER_TEMP/salida"
+          rm -rf "$SALIDA" && mkdir -p "$SALIDA"
+          cp "$APK" "$SALIDA/$APK_NOMBRE"
+          SHA="$(sha256sum "$SALIDA/$APK_NOMBRE" | cut -d' ' -f1)"
+          SIZE="$(stat -c%s "$SALIDA/$APK_NOMBRE")"
+          TAG="v${VN}-${VC}"
+
+          # Novedades: lo escrito al lanzar la compilación a mano, o el mensaje del commit
+          NOTAS="${NOTAS_MANUALES:-}"
+          if [ -z "$(printf '%s' "$NOTAS" | tr -d '[:space:]')" ]; then
+            NOTAS="$(git -C "$GITHUB_WORKSPACE" log -1 --format=%B | sed -e 's/[[:space:]]*$//')"
+            # Los mensajes que pone GitHub solo («Add files via upload», «Update x»…) no son novedades
+            # (si además escribiste una descripción debajo, se usa la descripción)
+            PRIMERA="${NOTAS%%$'\n'*}"
+            shopt -s nocasematch
+            if [[ "$PRIMERA" =~ ^(add\ files\ via\ upload|initial\ commit|merge\ .*|(update|create|delete|rename|add)\ [^\ ]+)$ ]]; then
+              if [[ "$NOTAS" == *$'\n'* ]]; then NOTAS="$(printf '%s\n' "${NOTAS#*$'\n'}" | sed -e '/./,$!d')"; else NOTAS=""; fi
+            fi
+            shopt -u nocasematch
+          fi
+          if [ -z "$(printf '%s' "$NOTAS" | tr -d '[:space:]')" ]; then NOTAS="Mejoras y correcciones."; fi
+          printf '%s\n' "$NOTAS" > "$SALIDA/notas.txt"
+
+          VC="$VC" VN="$VN" SHA="$SHA" SIZE="$SIZE" \
+          URL="https://github.com/$DESTINO/releases/download/$TAG/$APK_NOMBRE" \
+          FECHA="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+          python3 - "$SALIDA/notas.txt" > "$SALIDA/version.json" <<'PY'
+          import json, os, sys
+          notes = open(sys.argv[1], encoding='utf-8').read().strip()
+          print(json.dumps({
+              'versionCode': int(os.environ['VC']),
+              'versionName': os.environ['VN'],
+              'notes': notes[:2000],
+              'date': os.environ['FECHA'],
+              'apkUrl': os.environ['URL'],
+              'sha256': os.environ['SHA'],
+              'size': int(os.environ['SIZE']),
+          }, ensure_ascii=False, indent=2))
+          PY
+          {
+            printf '%s\n\n' "$NOTAS"
+            echo "---"
+            echo "Descarga **$APK_NOMBRE** e instálalo. Si ya tienes la app, se actualiza sola desde la propia app."
+          } > "$SALIDA/notas.md"
+          cat "$SALIDA/version.json"
+          {
+            echo "dir=$SALIDA"
+            echo "tag=$TAG"
+            echo "version_name=$VN"
+            echo "version_code=$VC"
+            echo "size=$SIZE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Guardar el APK en esta compilación
+        if: steps.codigo.outputs.hay == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: MusicLibraryKico-${{ steps.apk.outputs.version_name }}-${{ steps.apk.outputs.version_code }}
+          path: ${{ steps.apk.outputs.dir }}/${{ env.APK_NOMBRE }}
+          retention-days: 30
+
+      - name: Publicar la actualización
+        if: steps.codigo.outputs.hay == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DESTINO: ${{ github.repository }}
+          SALIDA: ${{ steps.apk.outputs.dir }}
+          TAG: ${{ steps.apk.outputs.tag }}
+          VN: ${{ steps.apk.outputs.version_name }}
+          VC: ${{ steps.apk.outputs.version_code }}
+          SIZE: ${{ steps.apk.outputs.size }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" "$SALIDA/$APK_NOMBRE" "$SALIDA/version.json" \
+            --repo "$DESTINO" \
+            --title "Music Library Kico V$VN" \
+            --notes-file "$SALIDA/notas.md" \
+            --latest
+
+          MB="$(awk -v s="$SIZE" 'BEGIN { printf "%.1f", s / 1048576 }')"
+          {
+            echo "## ✅ Music Library Kico V$VN publicada"
+            echo
+            echo "- Versión: **V$VN** (código $VC) · $MB MB"
+            echo "- Página de la versión: https://github.com/$DESTINO/releases/tag/$TAG"
+            echo "- Enlace fijo a la última versión (para nuevos usuarios): https://github.com/$DESTINO/releases/latest/download/$APK_NOMBRE"
+            echo
+            echo "Las apps instaladas verán «Nueva versión disponible» al abrirlas (comprueban como mucho cada 6 horas)."
+          } >> "$GITHUB_STEP_SUMMARY"
